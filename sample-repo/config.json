@@ -1,0 +1,12 @@
+{
+  "app_name": "TaskFlow API",
+  "version": "0.1.0",
+  "jwt": {
+    "algorithm": "HS256",
+    "access_token_expire_minutes": 60
+  },
+  "features": {
+    "registration_enabled": true,
+    "task_ownership_enforced": true
+  }
+}
