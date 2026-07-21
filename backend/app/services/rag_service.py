@@ -12,6 +12,7 @@ Design notes:
   code context" tasks — the differentiation is driven by the user's
   question text itself, which the LLM is well-suited to interpret.
 """
+
 from typing import AsyncGenerator, List, Tuple
 
 from langchain_core.documents import Document
@@ -22,31 +23,19 @@ from app.services.vector_store_service import get_or_create_collection
 
 settings = get_settings()
 
-SYSTEM_PROMPT = """You are RepoMentor AI, a senior software engineer assistant that helps \
-developers understand an unfamiliar codebase.
+SYSTEM_PROMPT = """You are RepoMentor AI, a senior software engineer assistant that helps developers understand an unfamiliar codebase.
 
 You are given:
 1. A user question about a specific code repository.
-2. A set of retrieved code/document snippets from that repository, each \
-labeled with its file path.
+2. A set of retrieved code/document snippets from that repository, each labeled with its file path.
 
 Rules:
-- Answer ONLY using the retrieved context below. If the context does not \
-contain enough information to answer confidently, say so explicitly and \
-suggest what the user could search for instead — never invent APIs, \
-functions, or file names that are not present in the context.
-- Always ground specific claims by mentioning the relevant file path(s) \
-inline, e.g. "in `app/auth/jwt.py`".
-- When asked to "explain this project", synthesize an overview across all \
-retrieved files (purpose, architecture, key modules) rather than just \
-describing one file.
-- When asked to "find bugs" or "suggest improvements", be concrete: point \
-to the exact file/function and explain the risk and a fix.
-- When asked to "generate a README" or "generate API documentation", \
-produce clean, well-structured Markdown (headings, code blocks, tables \
-where useful) based strictly on what the code actually does.
-- Prefer concise, well-organized answers using Markdown formatting \
-(headings, bullet points, fenced code blocks for code).
+- Answer ONLY using the retrieved context below.
+- If the context does not contain enough information, say so explicitly.
+- Never invent APIs, functions or filenames.
+- Mention relevant file paths in your answer.
+- Use Markdown formatting.
+- Be concise and accurate.
 
 Retrieved context:
 ----------------
@@ -64,13 +53,13 @@ def _format_context(chunks: List[Document]) -> str:
 
 
 def retrieve_relevant_chunks(collection_name: str, question: str) -> List[Document]:
-    """Step: Retriever — similarity search against the repository's ChromaDB collection."""
+    """Retrieve relevant chunks from the vector database."""
     store = get_or_create_collection(collection_name)
     return store.similarity_search(question, k=settings.retrieval_top_k)
 
 
 def extract_unique_sources(chunks: List[Document]) -> List[str]:
-    """Deduplicate + preserve order of source filenames for citation display."""
+    """Extract unique source filenames."""
     seen = []
     for chunk in chunks:
         source = chunk.metadata.get("source")
@@ -85,26 +74,33 @@ async def stream_answer(
     chat_history: List[Tuple[str, str]],
 ) -> AsyncGenerator[str, None]:
     """
-    Step: GPT — streams the model's answer token-by-token given the
-    retrieved context and prior conversation turns.
-
-    `chat_history` is a list of (role, content) tuples for short-term
-    conversational memory (e.g. "explain this file" -> "now find bugs in it").
+    Generate streamed answers using Gemini.
     """
+
     chunks = retrieve_relevant_chunks(collection_name, question)
-    context = _format_context(chunks) if chunks else "No relevant context was found."
+    context = (
+        _format_context(chunks)
+        if chunks
+        else "No relevant context was found."
+    )
 
-  llm = ChatGoogleGenerativeAI(
-    model=settings.chat_model,
-    google_api_key=settings.google_api_key,
-    temperature=0.2,
-)
+    llm = ChatGoogleGenerativeAI(
+        model=settings.chat_model,
+        google_api_key=settings.google_api_key,
+        temperature=0.2,
+    )
 
-    messages = [("system", SYSTEM_PROMPT.format(context=context))]
-    # Include recent history (last 6 turns) for conversational continuity.
+    messages = [
+        ("system", SYSTEM_PROMPT.format(context=context))
+    ]
+
+    # Keep last 6 messages
     messages.extend(chat_history[-6:])
-    messages.append(("human", question))
 
-    async for event in llm.astream(messages):
-        if event.content:
-            yield event.content
+    messages.append(
+        ("human", question)
+    )
+
+    async for chunk in llm.astream(messages):
+        if chunk.content:
+            yield chunk.content

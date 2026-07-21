@@ -10,6 +10,7 @@ keeps the service reusable/testable in isolation.
 """
 import os
 import shutil
+import time
 import uuid
 from collections import Counter
 
@@ -23,6 +24,40 @@ from app.utils.file_loader import load_repository_documents
 from app.utils.zip_extractor import safe_extract_zip, UnsafeZipError
 
 settings = get_settings()
+
+# Gemini's free tier allows ~100 embedding requests/minute. We stay safely
+# under that by embedding in small batches with a short pause between them,
+# and retrying with backoff if a batch still gets rate-limited.
+EMBED_BATCH_SIZE = 20
+EMBED_BATCH_PAUSE_SECONDS = 12
+MAX_RETRIES_PER_BATCH = 5
+
+
+def _embed_documents_with_backoff(collection, chunks: list) -> None:
+    """
+    Add `chunks` to the vector store in small batches, pausing between
+    batches and retrying with exponential backoff on 429 (rate limit)
+    errors instead of letting ingestion fail outright.
+    """
+    for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+        batch = chunks[start:start + EMBED_BATCH_SIZE]
+        attempt = 0
+        while True:
+            try:
+                collection.add_documents(batch)
+                break
+            except Exception as e:  # noqa: BLE001 - provider-specific rate-limit exception types vary
+                attempt += 1
+                is_rate_limit = "429" in str(e) or "quota" in str(e).lower()
+                if not is_rate_limit or attempt > MAX_RETRIES_PER_BATCH:
+                    raise
+                wait_seconds = min(60, EMBED_BATCH_PAUSE_SECONDS * (2 ** (attempt - 1)))
+                time.sleep(wait_seconds)
+
+        # Small pause between successful batches so we stay under the
+        # free-tier requests-per-minute quota even on larger repositories.
+        if start + EMBED_BATCH_SIZE < len(chunks):
+            time.sleep(EMBED_BATCH_PAUSE_SECONDS)
 
 
 class IngestionError(Exception):
@@ -70,9 +105,10 @@ def ingest_repository_zip(db: Session, zip_path: str, original_filename: str) ->
         # 3. Chunk
         chunks = split_documents_into_chunks(documents)
 
-        # 4 + 5. Embed & store in ChromaDB
+        # 4 + 5. Embed & store in ChromaDB (batched + retried to survive
+        # free-tier rate limits on the embedding API)
         collection = get_or_create_collection(collection_name)
-        collection.add_documents(chunks)
+        _embed_documents_with_backoff(collection, chunks)
 
         # 6. Persist per-file bookkeeping in SQLite
         chunk_counts = Counter(c.metadata.get("source") for c in chunks)
